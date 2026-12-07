@@ -2,8 +2,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable, Iterable
+from urllib.parse import urlparse
 
 from openminion.base.config.env import resolve_environment_config
+from openminion.modules.llm.providers.cortensor.config import (
+    resolve_cortensor_runtime_config,
+)
 from openminion.modules.storage.runtime.context import build_runtime_storage
 
 
@@ -164,12 +168,13 @@ def probe_provider_key(config: Any, provider_name: str) -> ProbeResult | None:
 def probe_provider_session(config: Any, provider_name: str) -> ProbeResult | None:
     if provider_name != "cortensor":
         return None
+    cortensor_cfg = resolve_cortensor_runtime_config(config)
     if not _cortensor_completion_mode(
-        api_mode=config.providers.cortensor.api_mode,
-        base_url=config.providers.cortensor.base_url,
+        api_mode=cortensor_cfg.api_mode,
+        base_url=cortensor_cfg.base_url,
     ):
         return None
-    session_ids = _resolve_cortensor_session_candidates(config)
+    session_ids = _resolve_cortensor_session_candidates(cortensor_cfg)
     if not session_ids:
         return ProbeResult(
             id="provider.cortensor.session_id",
@@ -315,14 +320,17 @@ def _resolve_key_source(config_key: str, env_name: str, default_env: str) -> str
     return None
 
 
-def _resolve_cortensor_session_candidates(config: Any) -> list[int]:
+def _resolve_cortensor_session_candidates(cortensor_cfg: Any) -> list[int]:
+    provider_cfg = getattr(
+        getattr(cortensor_cfg, "providers", None), "cortensor", cortensor_cfg
+    )
     seen: set[int] = set()
     results: list[int] = []
     for raw_value in [
-        config.providers.cortensor.session_id,
-        *list(config.providers.cortensor.session_ids),
-        *list(config.providers.cortensor.dedicated_session_ids),
-        *list(config.providers.cortensor.ephemeral_session_ids),
+        provider_cfg.session_id,
+        *list(provider_cfg.session_ids),
+        *list(provider_cfg.dedicated_session_ids),
+        *list(provider_cfg.ephemeral_session_ids),
     ]:
         try:
             parsed = int(raw_value)
@@ -339,4 +347,5 @@ def _cortensor_completion_mode(*, api_mode: str, base_url: str) -> bool:
     mode = (api_mode or "").strip().lower()
     if mode in {"cortensor_completion", "openai_chat"}:
         return mode == "cortensor_completion"
-    return base_url.strip().lower().endswith("/completions")
+    parsed_path = urlparse(base_url.strip()).path.rstrip("/").lower()
+    return parsed_path.endswith("/completions")

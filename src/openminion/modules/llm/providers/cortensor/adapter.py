@@ -289,7 +289,6 @@ class CortensorProvider:
         tool_call_strategy: str,
         base_url: str,
     ) -> dict[str, Any]:
-        del tool_call_strategy
         candidates = self._resolve_session_candidates(request=request, config=config)
         if not candidates:
             raise LLMCtlError(
@@ -318,6 +317,7 @@ class CortensorProvider:
                     config=config,
                     model=model,
                     session_id=session_id,
+                    tool_call_strategy=tool_call_strategy,
                 )
                 timeout_seconds = self._resolve_transport_timeout_seconds(
                     api_mode="cortensor_completion",
@@ -540,7 +540,13 @@ class CortensorProvider:
         config: dict[str, Any],
         model: str,
         session_id: int,
+        tool_call_strategy: str | None = None,
     ) -> dict[str, Any]:
+        effective_strategy = str(
+            request.metadata.get("tool_call_strategy")
+            or tool_call_strategy
+            or config.get("tool_call_strategy", "hybrid")
+        )
         timeout_seconds = self._resolve_positive_int(
             request.metadata.get("timeout_seconds"),
             default_value=_as_int(config.get("timeout_seconds"), 420),
@@ -561,7 +567,9 @@ class CortensorProvider:
         return {
             "model": model,
             "session_id": int(session_id),
-            "prompt": self._build_completion_prompt(request),
+            "prompt": self._build_completion_prompt(
+                request, tool_call_strategy=effective_strategy
+            ),
             "max_tokens": int(self._resolve_max_tokens(request=request, config=config)),
             "temperature": _as_float(
                 request.temperature
@@ -584,11 +592,19 @@ class CortensorProvider:
             "client_reference": str(request.metadata.get("client_reference", "")),
         }
 
-    def _build_completion_prompt(self, request: LLMRequest) -> str:
+    def _build_completion_prompt(
+        self, request: LLMRequest, *, tool_call_strategy: str = "hybrid"
+    ) -> str:
         sections: list[str] = []
         messages: list[tuple[str, str]] = []
         for msg in request.messages:
             content = str(msg.content or "").strip()
+            if msg.role == "assistant" and not content and msg.tool_calls:
+                serialized_calls = [
+                    {"name": tc.name, "arguments": tc.arguments}
+                    for tc in msg.tool_calls
+                ]
+                content = json.dumps({"tool_calls": serialized_calls})
             if not content:
                 continue
             role = (
@@ -597,28 +613,40 @@ class CortensorProvider:
                 else "user"
             )
             if role == "tool":
-                role = "assistant"
+                tool_label = msg.name or msg.tool_call_id or "tool"
+                content = f"[{tool_label}] {content}"
             messages.append((role, content))
 
         if not messages:
             return "user:\n\nassistant:"
 
-        current_user = ""
-        history_messages = messages
-        current_user = messages[-1][1]
-        history_messages = messages[:-1]
+        last_user_idx = -1
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx][0] == "user":
+                last_user_idx = idx
+                break
+
+        if last_user_idx >= 0:
+            current_user = messages[last_user_idx][1]
+            history_messages = messages[:last_user_idx]
+            trailing_tool_events = messages[last_user_idx + 1 :]
+        else:
+            current_user = messages[-1][1]
+            history_messages = messages[:-1]
+            trailing_tool_events = []
 
         system_chunks = [
             content
-            for role, content in history_messages
+            for role, content in messages
             if role == "system" and content.strip()
         ]
         if system_chunks:
             sections.append("System instruction:\n" + "\n\n".join(system_chunks))
 
-        if request.tools and supports_fallback_tool_calling(
-            request.metadata.get("tool_call_strategy", "hybrid")
-        ):
+        effective_strategy = str(
+            request.metadata.get("tool_call_strategy") or tool_call_strategy or "hybrid"
+        )
+        if request.tools and supports_fallback_tool_calling(effective_strategy):
             fallback_instruction = build_fallback_tool_call_instruction(request.tools)
             if fallback_instruction:
                 sections.append(fallback_instruction)
@@ -626,7 +654,7 @@ class CortensorProvider:
         filtered_history: list[tuple[str, str]] = [
             (role, content)
             for role, content in history_messages
-            if role in {"user", "assistant"}
+            if role in {"user", "assistant", "tool"}
         ]
         while (
             filtered_history
@@ -635,13 +663,18 @@ class CortensorProvider:
         ):
             filtered_history.pop()
 
-        history_lines: list[str] = []
-        for role, content in filtered_history:
-            history_lines.append(f"{role}: {content}")
+        history_lines: list[str] = [
+            f"{role}: {content}" for role, content in filtered_history
+        ]
         if history_lines:
             sections.append("Conversation history:\n" + "\n".join(history_lines))
 
         sections.append(f"user: {current_user.strip()}")
+        if trailing_tool_events:
+            trace_lines = [
+                f"{role}: {content}" for role, content in trailing_tool_events
+            ]
+            sections.append("Tool execution trace:\n" + "\n".join(trace_lines))
         sections.append("assistant:")
         return "\n\n".join(section for section in sections if section.strip())
 

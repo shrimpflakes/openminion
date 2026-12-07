@@ -29,13 +29,18 @@ class ProviderSetupPreset:
     recommended_models: tuple[str, ...]
     discovery_posture: ModelDiscoveryPosture
     is_local: bool = False
+    credential_optional: bool = False
     setup_help_url: str = ""
     requires_base_url: bool = False
     timeout_seconds: int | None = None
 
     @property
     def requires_credential(self) -> bool:
-        return bool(self.credential_env) and not self.is_local
+        return (
+            bool(self.credential_env)
+            and not self.is_local
+            and not self.credential_optional
+        )
 
 
 @dataclass(frozen=True)
@@ -150,6 +155,7 @@ _PRESETS: tuple[ProviderSetupPreset, ...] = (
         credential_env="CORTENSOR_API_KEY",
         recommended_models=("gpt-oss-20b",),
         discovery_posture="configured",
+        credential_optional=True,
     ),
     ProviderSetupPreset(
         preset_id="minimax",

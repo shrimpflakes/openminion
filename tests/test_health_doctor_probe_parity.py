@@ -25,10 +25,12 @@ class HealthDoctorProbeParityTests(unittest.TestCase):
 
     def test_storage_failure_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            blocker_file = Path(tmp) / "not-a-directory"
+            blocker_file.write_text("file", encoding="utf-8")
             config_path = self._write_config(
                 tmp,
                 provider="echo",
-                storage_path="/dev/null/openminion-health.db",
+                storage_path=str(blocker_file / "openminion-health.db"),
             )
             _, health_payload = self._run_health(config_path)
             _, doctor_payload = self._run_doctor(config_path)
